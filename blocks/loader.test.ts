@@ -226,3 +226,24 @@ Deno.test("a stale read whose revalidation is vetoed leaves the page cache decis
 
   assertEquals(ctx.vary.shouldCache, true);
 });
+
+Deno.test("a predicate that throws counts as a veto, not as a failed request", async () => {
+  const { cache, size } = memoryCache();
+  const { handler } = scriptedHandler(EMPTY);
+  const load = loaderOf(
+    {
+      cache: "stale-while-revalidate",
+      cacheKey: () => "camisa",
+      shouldCache: () => {
+        throw new Error("predicate bug");
+      },
+    },
+    handler,
+    cache,
+  );
+
+  const ctx = { vary: vary() };
+  assertEquals(await load(ctx), EMPTY);
+  assertEquals(size(), 0);
+  assertEquals(ctx.vary.shouldCache, false);
+});

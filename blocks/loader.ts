@@ -351,10 +351,23 @@ export const wrapLoader = (
         // `vetoed` travels with the result because a miss is single-flighted:
         // every caller that joined the flight gets this result, and each one
         // must mark its own response uncacheable.
+        // A predicate that throws must not fail a request whose result is
+        // already in hand, nor every caller sharing its flight: it counts as
+        // a veto, which only skips the write.
+        const isVetoed = (json: unknown) => {
+          if (!shouldCache) return false;
+          try {
+            return !shouldCache(json, props, req, ctx);
+          } catch (error) {
+            logger.error(`loader shouldCache error ${loader}: ${error}`);
+            return true;
+          }
+        };
+
         const callHandlerAndCache = async () => {
           const json = await handler(props, req, ctx);
 
-          if (shouldCache && !shouldCache(json, props, req, ctx)) {
+          if (isVetoed(json)) {
             stats.cache.add(1, { status: "vetoed", loader });
             return { json, vetoed: true };
           }
