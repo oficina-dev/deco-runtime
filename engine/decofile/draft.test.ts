@@ -4,6 +4,7 @@ import {
   clearDraftCache,
   DEFAULT_PREVIEW_API_DOMAINS,
   draftPointerFromRequest,
+  inlineDecofileFromProps,
   isDraftHostAllowed,
   isDraftPreviewEnabled,
   parseDraftPointer,
@@ -78,6 +79,27 @@ Deno.test("parseDraftPointer", async (t) => {
     assertEquals(parseDraftPointer(".leading.dot/x@v1"), null);
     assertEquals(parseDraftPointer("a.example/x#frag@v1"), null);
     assertEquals(parseDraftPointer("a.example/x y@v1"), null);
+  });
+
+  await t.step("rejects paths the URL parser would rewrite", () => {
+    for (
+      const p of [
+        "/api/o/decofile/../ok?token=x",
+        "/api/o/decofile/./v/main?token=x",
+        "/api/o/decofile/%2e%2e/ok?token=x",
+        "/api/o/decofile/%2E%2E/ok?token=x",
+        "/api/o/decofile/.%2e/ok?token=x",
+      ]
+    ) {
+      assertEquals(parseDraftPointer(`studio.decocms.com${p}@v1`), null, p);
+    }
+    // Encoded slashes in branch names are not rewritten, so they still parse.
+    assertEquals(
+      parseDraftPointer(
+        "studio.decocms.com/api/o/decofile/v/feature%2Fx?token=t@v1",
+      )?.path,
+      "/api/o/decofile/v/feature%2Fx?token=t",
+    );
   });
 
   await t.step("validates the version charset — it becomes a cache key", () => {
@@ -396,128 +418,161 @@ Deno.test("deco-hosted preview domain (setDecoSiteHost)", async (t) => {
     }
   });
 
-  await t.step("infers the per-developer <env>--<site>.deco.host dev tunnel", () => {
+  await t.step("does not allow <env>--<site>.deco.host", () => {
     setDecoSiteHost("farmrio");
     try {
-      assertEquals(isDraftPreviewEnabled({}), true);
-      // The host `deno task start` actually serves on (see daemon/tunnel.ts).
-      assertEquals(
-        isDraftHostAllowed("tavano--farmrio.deco.host", {}),
-        true,
-      );
-      // The `.deco.site` simpletunnel fallback is deliberately NOT matched: it
-      // shares the apex with the stable production domain, so matching it would
-      // widen the gate on production, not just dev machines.
-      assertEquals(
-        isDraftHostAllowed("tavano--farmrio.deco.site", {}),
-        false,
-      );
-      // Any developer env label — matched as a single label, like the deploy hash.
-      assertEquals(
-        isDraftHostAllowed("other-dev--farmrio.deco.host", {}),
-        true,
-      );
-      // Wrong site segment.
-      assertEquals(
-        isDraftHostAllowed("tavano--other.deco.host", {}),
-        false,
-      );
-      // Missing the `--` boundary (would collide with the exact <site>.deco.site).
-      assertEquals(
-        isDraftHostAllowed("farmrio.deco.host", {}),
-        false,
-      );
-      // The env must be a single label — no nested subdomain under deco.host.
-      assertEquals(
-        isDraftHostAllowed("x.evil--farmrio.deco.host", {}),
-        false,
-      );
-      // Empty env label.
-      assertEquals(
-        isDraftHostAllowed("--farmrio.deco.host", {}),
-        false,
-      );
-      // Wrong apex.
-      assertEquals(
-        isDraftHostAllowed("tavano--farmrio.deco.example", {}),
-        false,
-      );
+      assertEquals(isDraftHostAllowed("tavano--farmrio.deco.host", {}), false);
+      assertEquals(isDraftHostAllowed("tavano--farmrio.deco.site", {}), false);
     } finally {
       setDecoSiteHost(null);
     }
   });
 
-  await t.step("the kill switch disables the dev tunnel too", () => {
-    setDecoSiteHost("farmrio");
-    try {
-      const env = { DECO_ALLOWED_PREVIEW_HOSTS: "none" };
-      assertEquals(isDraftHostAllowed("tavano--farmrio.deco.host", env), false);
-    } finally {
-      setDecoSiteHost(null);
-    }
-  });
+  await t.step(
+    "infers the per-deploy envs-<site>--<hash>.decocdn.com host",
+    () => {
+      setDecoSiteHost("als-storefront");
+      try {
+        assertEquals(isDraftPreviewEnabled({}), true);
+        // The <hash> label changes every deploy — matched as a pattern.
+        assertEquals(
+          isDraftHostAllowed("envs-als-storefront--4l18ts.decocdn.com", {}),
+          true,
+        );
+        assertEquals(
+          isDraftHostAllowed("envs-als-storefront--abc123.decocdn.com", {}),
+          true,
+        );
+        // Wrong site prefix.
+        assertEquals(
+          isDraftHostAllowed("envs-other-site--4l18ts.decocdn.com", {}),
+          false,
+        );
+        // Missing the `envs-` prefix / the `--` separator.
+        assertEquals(
+          isDraftHostAllowed("als-storefront--4l18ts.decocdn.com", {}),
+          false,
+        );
+        assertEquals(
+          isDraftHostAllowed("envs-als-storefront-4l18ts.decocdn.com", {}),
+          false,
+        );
+        // Empty hash.
+        assertEquals(
+          isDraftHostAllowed("envs-als-storefront--.decocdn.com", {}),
+          false,
+        );
+        // The hash must be a single label — no sneaking a nested subdomain under
+        // an attacker-controlled *.decocdn.com.
+        assertEquals(
+          isDraftHostAllowed("envs-als-storefront--x.evil.decocdn.com", {}),
+          false,
+        );
+        // Wrong apex.
+        assertEquals(
+          isDraftHostAllowed("envs-als-storefront--4l18ts.example.com", {}),
+          false,
+        );
+      } finally {
+        setDecoSiteHost(null);
+      }
+    },
+  );
 
-  await t.step("infers the per-deploy envs-<site>--<hash>.decocdn.com host", () => {
-    setDecoSiteHost("als-storefront");
-    try {
-      assertEquals(isDraftPreviewEnabled({}), true);
-      // The <hash> label changes every deploy — matched as a pattern.
-      assertEquals(
-        isDraftHostAllowed("envs-als-storefront--4l18ts.decocdn.com", {}),
-        true,
-      );
-      assertEquals(
-        isDraftHostAllowed("envs-als-storefront--abc123.decocdn.com", {}),
-        true,
-      );
-      // Wrong site prefix.
-      assertEquals(
-        isDraftHostAllowed("envs-other-site--4l18ts.decocdn.com", {}),
-        false,
-      );
-      // Missing the `envs-` prefix / the `--` separator.
-      assertEquals(
-        isDraftHostAllowed("als-storefront--4l18ts.decocdn.com", {}),
-        false,
-      );
-      assertEquals(
-        isDraftHostAllowed("envs-als-storefront-4l18ts.decocdn.com", {}),
-        false,
-      );
-      // Empty hash.
-      assertEquals(
-        isDraftHostAllowed("envs-als-storefront--.decocdn.com", {}),
-        false,
-      );
-      // The hash must be a single label — no sneaking a nested subdomain under
-      // an attacker-controlled *.decocdn.com.
-      assertEquals(
-        isDraftHostAllowed("envs-als-storefront--x.evil.decocdn.com", {}),
-        false,
-      );
-      // Wrong apex.
-      assertEquals(
-        isDraftHostAllowed("envs-als-storefront--4l18ts.example.com", {}),
-        false,
-      );
-    } finally {
-      setDecoSiteHost(null);
-    }
-  });
+  await t.step(
+    "infers the pull request preview <site>-pr-<n>-site.deco.site host",
+    () => {
+      setDecoSiteHost("acme-storefront");
+      try {
+        assertEquals(
+          isDraftHostAllowed("acme-storefront-pr-298-site.deco.site", {}),
+          true,
+        );
+        assertEquals(
+          isDraftHostAllowed("acme-storefront-pr-1-site.deco.site", {}),
+          true,
+        );
+        // Another site's pull request.
+        assertEquals(
+          isDraftHostAllowed("other-site-pr-298-site.deco.site", {}),
+          false,
+        );
+        // The number is a positive integer: no label, no leading zero, not 0 or empty.
+        assertEquals(
+          isDraftHostAllowed("acme-storefront-pr-abc-site.deco.site", {}),
+          false,
+        );
+        assertEquals(
+          isDraftHostAllowed("acme-storefront-pr-012-site.deco.site", {}),
+          false,
+        );
+        assertEquals(
+          isDraftHostAllowed("acme-storefront-pr-0-site.deco.site", {}),
+          false,
+        );
+        assertEquals(
+          isDraftHostAllowed("acme-storefront-pr--site.deco.site", {}),
+          false,
+        );
+        assertEquals(
+          isDraftHostAllowed("acme-storefront-pr-1.x-site.deco.site", {}),
+          false,
+        );
+        // Missing the `-site` suffix, or off deco's apex.
+        assertEquals(
+          isDraftHostAllowed("acme-storefront-pr-298.deco.site", {}),
+          false,
+        );
+        assertEquals(
+          isDraftHostAllowed("acme-storefront-pr-298-site.example.com", {}),
+          false,
+        );
+        assertEquals(
+          isDraftHostAllowed(
+            "acme-storefront-pr-298-site.deco.site.evil.com",
+            {},
+          ),
+          false,
+        );
+      } finally {
+        setDecoSiteHost(null);
+      }
+    },
+  );
 
-  await t.step("the kill switch also disables the per-deploy preview host", () => {
-    setDecoSiteHost("als-storefront");
-    try {
-      const env = { DECO_ALLOWED_PREVIEW_HOSTS: "none" };
-      assertEquals(isDraftPreviewEnabled(env), false);
-      assertEquals(
-        isDraftHostAllowed("envs-als-storefront--4l18ts.decocdn.com", env),
-        false,
-      );
-    } finally {
-      setDecoSiteHost(null);
-    }
-  });
+  await t.step(
+    "the kill switch also disables the pull request preview host",
+    () => {
+      setDecoSiteHost("acme-storefront");
+      try {
+        assertEquals(
+          isDraftHostAllowed("acme-storefront-pr-298-site.deco.site", {
+            DECO_ALLOWED_PREVIEW_HOSTS: "none",
+          }),
+          false,
+        );
+      } finally {
+        setDecoSiteHost(null);
+      }
+    },
+  );
+
+  await t.step(
+    "the kill switch also disables the per-deploy preview host",
+    () => {
+      setDecoSiteHost("als-storefront");
+      try {
+        const env = { DECO_ALLOWED_PREVIEW_HOSTS: "none" };
+        assertEquals(isDraftPreviewEnabled(env), false);
+        assertEquals(
+          isDraftHostAllowed("envs-als-storefront--4l18ts.decocdn.com", env),
+          false,
+        );
+      } finally {
+        setDecoSiteHost(null);
+      }
+    },
+  );
 
   await t.step("is merged ON TOP of the site block, not replacing it", () => {
     setDraftPreviewHosts(["fila.vtex.app"]);
@@ -568,21 +623,27 @@ Deno.test("deco-hosted preview domain (setDecoSiteHost)", async (t) => {
     }
   });
 
-  await t.step("DECO_ALLOWED_PREVIEW_HOSTS=none kills the inferred host", () => {
-    setDraftPreviewHosts(["fila.vtex.app"]);
-    setDecoSiteHost("als-storefront");
-    try {
-      // The kill switch wins over the inferred host AND the site block, so a
-      // bad rollout can be stopped without a deploy.
-      const env = { DECO_ALLOWED_PREVIEW_HOSTS: "none" };
-      assertEquals(isDraftPreviewEnabled(env), false);
-      assertEquals(isDraftHostAllowed("als-storefront.deco.site", env), false);
-      assertEquals(isDraftHostAllowed("fila.vtex.app", env), false);
-    } finally {
-      setDraftPreviewHosts([]);
-      setDecoSiteHost(null);
-    }
-  });
+  await t.step(
+    "DECO_ALLOWED_PREVIEW_HOSTS=none kills the inferred host",
+    () => {
+      setDraftPreviewHosts(["fila.vtex.app"]);
+      setDecoSiteHost("als-storefront");
+      try {
+        // The kill switch wins over the inferred host AND the site block, so a
+        // bad rollout can be stopped without a deploy.
+        const env = { DECO_ALLOWED_PREVIEW_HOSTS: "none" };
+        assertEquals(isDraftPreviewEnabled(env), false);
+        assertEquals(
+          isDraftHostAllowed("als-storefront.deco.site", env),
+          false,
+        );
+        assertEquals(isDraftHostAllowed("fila.vtex.app", env), false);
+      } finally {
+        setDraftPreviewHosts([]);
+        setDecoSiteHost(null);
+      }
+    },
+  );
 });
 
 Deno.test("draftPointerFromRequest", async (t) => {
@@ -698,6 +759,56 @@ Deno.test("resolveDraftForRequest", async (t) => {
     );
     assertEquals(called, false);
   });
+});
+
+Deno.test("inline __decofile is honoured only with a Studio draft grant", async () => {
+  clearDraftCache();
+  const decofile = { site: { __resolveType: "site/apps/site.ts" } };
+  const body = { __props: { path: "/" }, __decofile: decofile };
+  const preview =
+    "https://preview.example/live/previews/website/pages/Page.tsx";
+  const headers = { host: "preview.example" };
+  // every fetch "succeeds": only the pointer decides
+  const opts = {
+    env: ENV_ON,
+    fetchImpl: (() => Promise.resolve(jsonResponse({}))) as typeof fetch,
+  };
+  const withPointer = (pointer: string) =>
+    new Request(`${preview}?__draft=${encodeURIComponent(pointer)}`, {
+      headers,
+    });
+  const dropped = { props: { path: "/" }, decofile: null };
+
+  // anonymous: the decofile is dropped, __props still render
+  assertEquals(
+    await inlineDecofileFromProps(
+      body,
+      new Request(preview, { headers }),
+      opts,
+    ),
+    dropped,
+  );
+  // 2xx sources that prove no grant: the site's own loopback `/.decofile`,
+  // a non-API Studio path, a sandbox host under `.decocms.com`
+  for (
+    const pointer of [
+      "127.0.0.1:8000/.decofile@x",
+      "localhost:8000/api/o/decofile/m/b?token=t@x",
+      "studio.decocms.com/.well-known/openid-configuration@x",
+      "h.preview.decocms.com/api/o/decofile/m/b?token=t@x",
+    ]
+  ) {
+    assertEquals(
+      await inlineDecofileFromProps(body, withPointer(pointer), opts),
+      dropped,
+      pointer,
+    );
+  }
+  // the Studio grant the editor appends to the render URL
+  assertEquals(
+    await inlineDecofileFromProps(body, withPointer(`${P}@v1`), opts),
+    { props: { path: "/" }, decofile },
+  );
 });
 
 Deno.test("applyDraftCookie", async (t) => {

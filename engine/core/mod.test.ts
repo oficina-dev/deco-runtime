@@ -10,6 +10,13 @@ import { ReleaseResolver } from "../../engine/core/mod.ts";
 import { fromEndpoint, fromJSON } from "../../engine/decofile/fetcher.ts";
 import defaults from "../manifest/fresh.ts";
 import { RequestContext } from "../../deco.ts";
+import { HttpError } from "../errors.ts";
+import { payloadForFunc } from "../../utils/invoke.server.ts";
+import {
+  batchInvoke,
+  invoke,
+  payloadToResolvable,
+} from "../../runtime/features/invoke.ts";
 
 Deno.test(".with({ release }) does not inherit stale resolve hints", async () => {
   // Hints are cached by resolveType (block id) and derived from the release's
@@ -51,6 +58,156 @@ Deno.test(".with({ release }) does not inherit stale resolve hints", async () =>
   assertEquals(await drafted.resolve<{ content: unknown }>("page", {}), {
     content: { value: "from-draft" },
   });
+});
+
+Deno.test(".with({ release }) does not inherit once-per-release results", async () => {
+  // `website/loaders/pages.ts` builds the route table under `runOnce`. If a
+  // draft-bound resolver inherits the published release's memo, a page that
+  // exists only in the draft never gets a route and the request falls through
+  // to the catch-all (e.g. the PLP's not-found page).
+  const page = Object.assign((props: unknown) => props, { type: "pages" });
+  const resolvers = { ...defaults, page } as unknown as ResolverMap;
+  const published = fromJSON({
+    "pages-home": { __resolveType: "page", path: "/" },
+  });
+  const draft = fromJSON({
+    "pages-home": { __resolveType: "page", path: "/" },
+    "pages-new": { __resolveType: "page", path: "/new" },
+  });
+  const selectPages = { type: "pages", __resolveType: "blockSelector" };
+
+  const base = new ReleaseResolver<BaseContext>({
+    release: published,
+    resolvers,
+  });
+  assertEquals(Object.keys(await base.resolve(selectPages, {})), [
+    "pages-home",
+  ]);
+
+  const drafted = base.with({ release: draft });
+  assertEquals(Object.keys(await drafted.resolve(selectPages, {})).sort(), [
+    "pages-home",
+    "pages-new",
+  ]);
+  // The published resolver keeps its own memo.
+  assertEquals(Object.keys(await base.resolve(selectPages, {})), [
+    "pages-home",
+  ]);
+});
+
+Deno.test("external invoke only runs loaders and actions", async () => {
+  const loader = Object.assign(() => ({ ok: true }), { type: "loaders" });
+  const app = Object.assign(() => ({ apiKey: "secret" }), { type: "apps" });
+  const resolvers = {
+    ...defaults,
+    "site/loaders/x.ts": loader,
+    "site/apps/site.ts": app,
+  } as unknown as ResolverMap;
+  const release = fromJSON({
+    site: { __resolveType: "site/apps/site.ts" },
+    "Saved Loader": { __resolveType: "site/loaders/x.ts" },
+    // a saved block shadowing a loader path resolves to the app, not the loader
+    "site/loaders/y.ts": { __resolveType: "site/apps/site.ts" },
+  });
+  const resolver = new ReleaseResolver<BaseContext>({ release, resolvers });
+  // what the HTTP routes resolve (path key, and a nested batch entry)
+  const http = (key: string) =>
+    resolver.resolve<unknown>(
+      payloadToResolvable({ nested: { key, props: {} } } as never),
+      {},
+    );
+
+  assertEquals(await http("site/loaders/x.ts"), {
+    nested: { ok: true },
+  });
+  assertEquals(await http("Saved Loader"), { nested: { ok: true } });
+  for (
+    const key of ["site", "state", "resolvables", "site/loaders/y.ts", "nope"]
+  ) {
+    const err = await assertRejects(() => http(key), HttpError);
+    assertEquals(err.status, 404, key);
+  }
+  // server-side ctx.invoke keeps full access
+  assertEquals(
+    await resolver.resolve<unknown>(
+      payloadForFunc({ key: "site", props: {} } as never),
+      {},
+    ),
+    { apiKey: "secret" },
+  );
+});
+
+Deno.test("external invoke refuses blocks nested in its props", async () => {
+  // The engine resolves invoke props before the invoked loader runs, so a
+  // section named there would run with the caller's props.
+  const ran: string[] = [];
+  const loader = Object.assign((props: unknown) => props, { type: "loaders" });
+  const section = Object.assign(() => {
+    ran.push("section");
+    return {};
+  }, { type: "sections" });
+  const resolvers = {
+    ...defaults,
+    "site/loaders/x.ts": loader,
+    "site/sections/S.tsx": section,
+  } as unknown as ResolverMap;
+  const release = fromJSON({
+    "Saved Loader": { __resolveType: "site/loaders/x.ts" },
+    "Saved Section": { __resolveType: "site/sections/S.tsx" },
+  });
+  const resolver = new ReleaseResolver<BaseContext>({ release, resolvers });
+  const state = { resolve: resolver.resolverFor({}) } as never;
+  const http = (key: string, props: unknown) =>
+    invoke(key as never, props as never, [], state);
+
+  assertEquals(
+    await http("site/loaders/x.ts", {
+      a: { __resolveType: "resolved", data: 1 },
+      b: { __resolveType: "Saved Loader" },
+    }),
+    { a: 1, b: {} },
+  );
+
+  const nested = [
+    { __resolveType: "site/sections/S.tsx" },
+    { __resolveType: "Saved Section" },
+    { __resolveType: ["site/sections/S.tsx"] },
+    { __resolveType: "invoke", block: "site/sections/S.tsx", props: {} },
+    { __resolveType: "preview", block: "site/sections/S.tsx", props: {} },
+    { __resolveType: "resolvables" },
+  ];
+  for (const p of nested) {
+    const label = JSON.stringify(p);
+    const err = await assertRejects(
+      () => http("site/loaders/x.ts", { deep: [{ p }] }),
+      HttpError,
+      undefined,
+      label,
+    );
+    assertEquals(err.status, 404, label);
+    const batchErr = await assertRejects(
+      () =>
+        batchInvoke(
+          { one: { key: "site/loaders/x.ts", props: { p } } } as never,
+          state,
+        ),
+      HttpError,
+      undefined,
+      label,
+    );
+    assertEquals(batchErr.status, 404, label);
+  }
+  assertEquals(ran, []);
+
+  // server-side ctx.invoke is not an HTTP payload: unchanged
+  await resolver.resolve(
+    payloadForFunc({
+      key: "site/loaders/x.ts",
+      props: { p: { __resolveType: "site/sections/S.tsx" } },
+    } as never),
+    {},
+  );
+  assertEquals(ran, ["section"]);
 });
 
 Deno.test("dispose() unsubscribes the resolver from its release", () => {
@@ -576,4 +733,47 @@ Deno.test("aborted reads must not poison the shared memo", async (t) => {
       assertEquals(await tryResolve(ctx), { title: "hello" });
     },
   );
+});
+
+Deno.test("resolve reuses the merged resolvables while the release state is unchanged", async () => {
+  // `{ ...state, ...ownResolvables }` copies the whole decofile; `resolve` runs
+  // many times per request, so the merge must only be redone when the release
+  // hands back a different state object.
+  const seen: unknown[] = [];
+  const resolvers = {
+    capture: (_props: unknown, ctx: BaseContext) => {
+      seen.push(ctx.resolvables);
+      return ctx.resolvables;
+    },
+  } as unknown as ResolverMap;
+  let state: Record<string, unknown> = {
+    block: { __resolveType: "capture" },
+    shared: "from-release",
+  };
+  const release = {
+    state: () => Promise.resolve(state),
+    revision: () => Promise.resolve(String(Object.keys(state).length)),
+    onChange: () => ({ [Symbol.dispose]: () => {} }),
+  } as unknown as ConstructorParameters<typeof ReleaseResolver>[0]["release"];
+  const resolver = new ReleaseResolver<BaseContext>({
+    release,
+    resolvers,
+    resolvables: { shared: "from-app", own: "app-only" },
+  });
+
+  const first = await resolver.resolve<Record<string, unknown>>("block", {});
+  await resolver.resolve("block", {});
+  assertEquals(seen[0] === seen[1], true, "same state → same merged object");
+  assertEquals(
+    first.shared,
+    "from-app",
+    "own resolvables win over the release",
+  );
+  assertEquals(first.own, "app-only");
+
+  state = { ...state, added: "new-block" };
+  const next = await resolver.resolve<Record<string, unknown>>("block", {});
+  assertEquals(seen[2] === seen[0], false, "new state → merge is redone");
+  assertEquals(next.added, "new-block");
+  assertEquals(next.shared, "from-app");
 });
