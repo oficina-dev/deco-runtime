@@ -75,6 +75,11 @@ export function parseDraftPointer(
   const authority = authorityAndPath.slice(0, slash).toLowerCase();
   const path = authorityAndPath.slice(slash);
   if (!PATH_RE.test(path)) return null;
+  // The fetch goes to `new URL(path, origin)`, which collapses dot segments
+  // (`..`, `%2e%2e`). Refuse any path the URL parser would rewrite, so every
+  // check on `path` sees exactly what gets fetched.
+  const normalized = new URL(path, "http://h");
+  if (normalized.pathname + normalized.search !== path) return null;
 
   const [host, port, extra] = authority.split(":");
   if (extra !== undefined) return null;
@@ -203,9 +208,8 @@ export function setDraftPreviewHosts(hosts: readonly unknown[]): void {
  *   - `envs-<site>--<hash>.decocdn.com` — the per-deploy preview URL, whose
  *     `<hash>` label changes every deploy (so it is matched as a PATTERN, never
  *     a fixed allowlist entry).
- *   - `<env>--<site>.deco.host` — the per-developer dev tunnel that
- *     `deno task start` serves on, whose `<env>` label varies per developer (so
- *     it too is matched as a PATTERN — see `matchesDevTunnel`).
+ *   - `<site>-pr-<number>-site.deco.site` — a pull request's preview
+ *     environment, one per pull request (also a PATTERN).
  *
  * All are MERGED with the site-block/env list rather than replacing it: they
  * are deco-operated infra, so a signed draft grant can preview there out of the
@@ -228,39 +232,10 @@ export function setDecoSiteHost(site: string | null | undefined): void {
 const DEPLOY_PREVIEW_SUFFIX = ".decocdn.com";
 /** A single DNS label — the per-deploy `<hash>`, which carries no dots. */
 const DEPLOY_HASH_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
-
-/**
- * Apex of deco's per-developer dev tunnel: `deno task start` exposes the local
- * server at `<env>--<site>.deco.host` (the `decoHost` tunnel, the default — see
- * `daemon/tunnel.ts` and `DECO_HOST`).
- *
- * Deliberately NOT the simpletunnel fallback `<env>--<site>.deco.site`: `.deco.site`
- * is also the STABLE PRODUCTION apex (`<site>.deco.site`, the exact host
- * previewConfig already infers), so matching `--<site>.deco.site` here would
- * widen the draft gate on production deployments, not just dev machines. The
- * fallback is a rare `DECO_HOST=false` opt-out; those devs can preview via
- * localhost or an explicit `DECO_ALLOWED_PREVIEW_HOSTS` entry instead.
- */
-const DEV_TUNNEL_APEX = ".deco.host";
-
-/**
- * Whether `host` is this site's dev tunnel: `<env>--<site>.deco.host`.
- *
- * The `<env>` label is per-developer (`tavano` in `tavano--farmrio.deco.host`),
- * so — like the per-deploy `<hash>` — it can't be a fixed allowlist entry, but
- * it is pinned to a SINGLE DNS label ahead of the literal `--<site>` boundary.
- * Nothing under an attacker-controlled subdomain can widen the match: the site
- * segment and apex are fixed, and the env segment carries no dots. The apex is
- * dev-only (`.deco.host`, never the production `.deco.site`), so this stays
- * inert on production.
- */
-function matchesDevTunnel(host: string, site: string | null): boolean {
-  if (!site) return false;
-  const suffix = `--${site}${DEV_TUNNEL_APEX}`; // e.g. `--farmrio.deco.host`
-  if (!host.endsWith(suffix)) return false;
-  const envLabel = host.slice(0, -suffix.length);
-  return DEPLOY_HASH_RE.test(envLabel);
-}
+/** Suffix of a pull request's preview environment (`<site>-pr-<n>-site.deco.site`). */
+const PULL_REQUEST_PREVIEW_SUFFIX = "-site.deco.site";
+/** A pull request number: digits only, no leading zero. */
+const PULL_REQUEST_NUMBER_RE = /^[1-9][0-9]*$/;
 
 /**
  * Whether `host` is a local dev origin — `localhost`, either loopback IP
@@ -291,10 +266,10 @@ function isLocalDevHost(host: string): boolean {
  * deploy, add a machine-specific port) — not the primary configuration.
  *
  * The deco-hosted domains inferred from the site name (`<site>.deco.site` as an
- * exact host, `envs-<site>--<hash>.decocdn.com` as `deployPreviewPrefix`, and
- * the `<env>--<site>.deco.host` dev tunnel via `site`) are always ADDED
- * on top, so a signed draft grant can preview on deco-operated infra — including
- * the local dev tunnel — without any per-site config.
+ * exact host, `envs-<site>--<hash>.decocdn.com` as `deployPreviewPrefix` and
+ * `<site>-pr-<n>-site.deco.site` as `pullRequestPreviewPrefix`) are
+ * always ADDED on top, so a signed draft grant can preview on deco-operated
+ * infra without any per-site config.
  *
  * The sentinel `DECO_ALLOWED_PREVIEW_HOSTS=none` is a KILL SWITCH: it disables
  * preview entirely — the inferred hosts and the site block included — so a bad
@@ -303,9 +278,7 @@ function isLocalDevHost(host: string): boolean {
 function previewConfig(env: EnvLike): {
   hosts: string[];
   deployPreviewPrefix: string | null;
-  /** Resolved site name, for the dev-tunnel match (`matchesDevTunnel`); null
-   * when unset or killed. */
-  site: string | null;
+  pullRequestPreviewPrefix: string | null;
   /** Whether local dev hosts (see `isLocalDevHost`) may render drafts. Always
    * true except under the `none` kill switch. */
   localAllowed: boolean;
@@ -315,7 +288,12 @@ function previewConfig(env: EnvLike): {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
   if (fromEnv.includes("none")) {
-    return { hosts: [], deployPreviewPrefix: null, site: null, localAllowed: false };
+    return {
+      hosts: [],
+      deployPreviewPrefix: null,
+      pullRequestPreviewPrefix: null,
+      localAllowed: false,
+    };
   }
   const configured = fromEnv.length > 0 ? fromEnv : (G.__decoDraftHosts ?? []);
   const site = G.__decoSite;
@@ -323,15 +301,17 @@ function previewConfig(env: EnvLike): {
     return {
       hosts: configured,
       deployPreviewPrefix: null,
-      site: null,
+      pullRequestPreviewPrefix: null,
       localAllowed: true,
     };
   }
   const decoSite = `${site}.deco.site`;
   return {
-    hosts: configured.includes(decoSite) ? configured : [...configured, decoSite],
+    hosts: configured.includes(decoSite)
+      ? configured
+      : [...configured, decoSite],
     deployPreviewPrefix: `envs-${site}--`,
-    site,
+    pullRequestPreviewPrefix: `${site}-pr-`,
     localAllowed: true,
   };
 }
@@ -353,14 +333,30 @@ function matchesDeployPreview(host: string, prefix: string | null): boolean {
 }
 
 /**
+ * Whether `host` is a pull request's preview environment
+ * `<site>-pr-<number>-site.deco.site`. The number is digits only, so the match
+ * stays a single label under deco's own `deco.site`.
+ */
+function matchesPullRequestPreview(
+  host: string,
+  prefix: string | null,
+): boolean {
+  if (!prefix) return false;
+  if (!host.startsWith(prefix) || !host.endsWith(PULL_REQUEST_PREVIEW_SUFFIX)) {
+    return false;
+  }
+  const number = host.slice(prefix.length, -PULL_REQUEST_PREVIEW_SUFFIX.length);
+  return PULL_REQUEST_NUMBER_RE.test(number);
+}
+
+/**
  * Whether `host` (as seen on the request) may render drafts.
  *
  * Local dev hosts are always allowed (see `isLocalDevHost`) so a dev server
- * previews with no config, as is this site's dev tunnel
- * (`<env>--<site>.deco.host`, see `matchesDevTunnel`) — the host
- * `deno task start` actually serves on. Otherwise the host is exact-matched
+ * previews with no config. Otherwise the host is exact-matched
  * against the allowlist (port included — a configured `localhost:3100` is
- * matched here, not by the local rule) and the per-deploy preview pattern. The
+ * matched here, not by the local rule), the per-deploy preview pattern and the
+ * pull request preview pattern. The
  * header is spoofable by a direct-to-origin request, but the draft id is the
  * actual capability; host-scoping bounds blast radius (production domains stay
  * inert), it is not a secret.
@@ -375,14 +371,15 @@ export function isDraftHostAllowed(
   return (cfg.localAllowed && isLocalDevHost(h)) ||
     cfg.hosts.includes(h) ||
     matchesDeployPreview(h, cfg.deployPreviewPrefix) ||
-    matchesDevTunnel(h, cfg.site);
+    matchesPullRequestPreview(h, cfg.pullRequestPreviewPrefix);
 }
 
 /**
  * True when any host is allowed to preview. A cheap read callers use to gate
  * BEFORE touching the network. Local dev hosts are always allowed, so this is
  * effectively always on (a site with a resolved name additionally enables its
- * inferred `<site>.deco.site` / `envs-<site>--*.decocdn.com` hosts);
+ * inferred `<site>.deco.site` / `envs-<site>--*.decocdn.com` /
+ * `<site>-pr-*-site.deco.site` hosts);
  * `DECO_ALLOWED_PREVIEW_HOSTS=none` forces it back to fully inert. The
  * per-request host match happens later, in `isDraftHostAllowed`.
  */
@@ -600,4 +597,63 @@ export async function resolveDraftForRequest(
   if (!pointer) return null;
   if (!isDraftHostAllowed(draftHostFromRequest(request), env)) return null;
   return resolveDraftDecofile({ pointer, env, fetchImpl: options.fetchImpl });
+}
+
+/** Studio's hosted decofile API. Its 2xx proves a Studio-signed draft token. */
+const STUDIO_API_HOSTS = ["studio.decocms.com", "studio-stg.decocms.com"];
+/** `/api/<org>/decofile/<virtualMcpId>/<branch>?…token=…` */
+const STUDIO_DECOFILE_PATH_RE =
+  /^\/api\/[^/?]+\/decofile\/[^/?]+\/[^/?]+\?(?:[^#]*&)?token=[^&]+/;
+
+const isLocalApiHost = (host: string): boolean =>
+  host === "localhost" || host === "127.0.0.1" ||
+  host.endsWith(".localhost") || host === "local.studio.decocms.com";
+
+/**
+ * Whether a draft pointer can only resolve with a Studio-signed token: it must
+ * address Studio's decofile API with a token, on Studio's own host. A 2xx from
+ * anywhere else proves nothing — loopback reaches the site's own public
+ * `/.decofile`, and other `*.decocms.com` hosts (sandbox previews) serve
+ * tenant code. Local API hosts only count on a local dev runtime.
+ */
+export function isStudioDraftGrant(
+  pointer: string | null,
+  allowLocalApi: boolean,
+): boolean {
+  const parsed = parseDraftPointer(pointer);
+  if (!parsed || !STUDIO_DECOFILE_PATH_RE.test(parsed.path)) return false;
+  if (STUDIO_API_HOSTS.includes(parsed.host)) return true;
+  return allowLocalApi && isLocalApiHost(parsed.host.split(":")[0]);
+}
+
+export interface InlineDecofileOptions extends ResolveDraftForRequestOptions {
+  /** Accept a local Studio API (dev runtimes only). Defaults to false. */
+  allowLocalApi?: boolean;
+}
+
+/**
+ * Splits a preview editor's `{ __props, __decofile }` body (`/live/previews`).
+ * The inline decofile replaces EVERY block for that render, app configs
+ * included, so it is honoured only when the request also carries a Studio draft
+ * grant (`isStudioDraftGrant`) that resolves (`resolveDraftForRequest`).
+ * Otherwise it is dropped and
+ * `__props` render against the published release like any other preview props.
+ */
+export async function inlineDecofileFromProps(
+  // deno-lint-ignore no-explicit-any
+  props: any,
+  request: Request,
+  options: InlineDecofileOptions = {},
+  // deno-lint-ignore no-explicit-any
+): Promise<{ props: any; decofile: Record<string, unknown> | null }> {
+  if (!props?.__decofile) return { props, decofile: null };
+  const { __decofile: decofile, __props } = props;
+  const pointer = draftPointerFromRequest(request);
+  const granted = isStudioDraftGrant(pointer, options.allowLocalApi ?? false) &&
+    await resolveDraftForRequest(request, options).catch(() => null);
+  if (!granted) return { props: __props, decofile: null };
+  return {
+    props: __props,
+    decofile: typeof decofile === "string" ? JSON.parse(decofile) : decofile,
+  };
 }

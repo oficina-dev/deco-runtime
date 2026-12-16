@@ -1,5 +1,9 @@
 import { Context } from "../../deco.ts";
 import { FieldResolver } from "../../engine/core/resolver.ts";
+import {
+  RENDER_SIGNATURE_PARAM,
+  renderSigner,
+} from "../features/renderSignature.ts";
 
 const LAZY_SECTION_PATH = "/Rendering/Lazy.tsx";
 
@@ -86,6 +90,14 @@ export function buildLazyUrl(
       JSON.stringify(FieldResolver.minify(resolveChain.slice(0, -1))),
     ],
   ]);
+  // Signed like useSection's URLs, or /deco/render warns (report) or 403s
+  // (enforce) every lazy section the app fetches. See renderSignature.ts.
+  const signature = renderSigner().sign({
+    props: params.get("props")!,
+    resolveChain: params.get("resolveChain"),
+    pathTemplate: ctx.pathTemplate,
+  });
+  if (signature) params.set(RENDER_SIGNATURE_PARAM, signature);
   if (ctx.renderSalt) params.set("renderSalt", ctx.renderSalt);
   if (ctx.cb) params.set("__cb", ctx.cb);
   return `/deco/render?${params}`;
