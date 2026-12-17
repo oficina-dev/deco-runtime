@@ -57,23 +57,26 @@ const resolverFor = (
 };
 
 /**
+ * Whether an external caller may run this module. A site may also open a
+ * section by listing it "public" in `visibilityOverrides`, as it does for a
+ * private loader: only a section whose props are public anyway. Any other type
+ * (apps, pages, flags...) stays closed even if listed.
+ */
+const isExternallyInvokable = (
+  found: { resolver: Resolver; key: string } | undefined,
+): boolean => {
+  const type = found?.resolver.type;
+  if (type === undefined) return false;
+  if (EXTERNALLY_INVOKABLE_TYPES.has(type)) return true;
+  return type === "sections" &&
+    Context.active()?.visibilityOverrides?.[found!.key] === "public";
+};
+
+/**
  * Engine built-ins an external caller may name inside invoke props: they only
  * shape the data they are given. The others run a block they take by name
  * (`invoke`, `preview`) or hand out the decofile (`state`, `resolvables`, ...).
  */
-/**
- * Whether an external caller may run this module. A site may open one that is
- * not a loader or action by its key, as it does for a private loader
- * (`visibilityOverrides`): a section whose props are public anyway.
- */
-const isExternallyInvokable = (
-  found: { resolver: Resolver; key: string } | undefined,
-): boolean =>
-  !!found && found.resolver.type !== undefined && (
-    EXTERNALLY_INVOKABLE_TYPES.has(found.resolver.type) ||
-    Context.active()?.visibilityOverrides?.[found.key] === "public"
-  );
-
 const EXTERNALLY_RESOLVABLE_BUILTINS = new Set([
   "resolved",
   "selectKeys",
