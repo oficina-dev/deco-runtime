@@ -1,4 +1,5 @@
 import PreviewNotAvailable from "../../components/PreviewNotAvailable.tsx";
+import { Context } from "../../deco.ts";
 import { type DotNestedKeys, pickPaths } from "../../utils/object.ts";
 import type { ResolveOptions } from "../core/mod.ts";
 import { notFound } from "../errors.ts";
@@ -39,11 +40,12 @@ const EXTERNALLY_INVOKABLE_TYPES = new Set(["loaders", "actions", "functions"]);
 const resolverFor = (
   resolveType: string,
   { resolvers, resolvables }: Pick<BaseContext, "resolvers" | "resolvables">,
-): Resolver | undefined => {
+): { resolver: Resolver; key: string } | undefined => {
   let current = resolveType;
   for (let i = 0; i < MAX_SELECT_BLOCK_DEPTH; i++) {
     if (!(current in resolvables)) {
-      return resolvers[current];
+      return resolvers[current] &&
+        { resolver: resolvers[current], key: current };
     }
     const resolvable = resolvables[current];
     if (!isResolvable(resolvable)) {
@@ -59,6 +61,19 @@ const resolverFor = (
  * shape the data they are given. The others run a block they take by name
  * (`invoke`, `preview`) or hand out the decofile (`state`, `resolvables`, ...).
  */
+/**
+ * Whether an external caller may run this module. A site may open one that is
+ * not a loader or action by its key, as it does for a private loader
+ * (`visibilityOverrides`): a section whose props are public anyway.
+ */
+const isExternallyInvokable = (
+  found: { resolver: Resolver; key: string } | undefined,
+): boolean =>
+  !!found && found.resolver.type !== undefined && (
+    EXTERNALLY_INVOKABLE_TYPES.has(found.resolver.type) ||
+    Context.active()?.visibilityOverrides?.[found.key] === "public"
+  );
+
 const EXTERNALLY_RESOLVABLE_BUILTINS = new Set([
   "resolved",
   "selectKeys",
@@ -77,14 +92,14 @@ export const isExternallyResolvable = (
   ctx: Pick<BaseContext, "resolvers" | "resolvables">,
 ): boolean => {
   if (typeof resolveType !== "string") return false;
-  const resolver = resolverFor(resolveType, ctx);
-  if (!resolver) return false;
-  if (resolver.type !== undefined) {
-    return EXTERNALLY_INVOKABLE_TYPES.has(resolver.type);
+  const found = resolverFor(resolveType, ctx);
+  if (!found) return false;
+  if (found.resolver.type !== undefined) {
+    return EXTERNALLY_INVOKABLE_TYPES.has(found.resolver.type);
   }
   // A built-in, named directly and not through a saved block.
   return EXTERNALLY_RESOLVABLE_BUILTINS.has(resolveType) &&
-    resolver === ctx.resolvers[resolveType];
+    found.resolver === ctx.resolvers[resolveType];
 };
 
 function createDeferred<T, R extends { data: T; deferred?: boolean }>(
@@ -154,7 +169,7 @@ export default {
         const resolver = resolverFor(value.__resolveType, {
           resolvers,
           resolvables,
-        });
+        })?.resolver;
         if (resolver !== undefined && resolver.type === type) {
           blocks[key] = value;
         }
@@ -235,9 +250,7 @@ export default {
   ) {
     if (
       source === "external" &&
-      !EXTERNALLY_INVOKABLE_TYPES.has(
-        resolverFor(block, { resolvers, resolvables })?.type ?? "",
-      )
+      !isExternallyInvokable(resolverFor(block, { resolvers, resolvables }))
     ) {
       notFound({ message: "block not found", code: "BLOCK_NOT_FOUND" });
     }
